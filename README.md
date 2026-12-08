@@ -380,6 +380,10 @@ vlm:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PDF2MD_PARALLEL_WORKERS` | `10` | Max parallel API calls |
+| `PDF2MD_DOCLING_BACKEND` | `pypdfium2` | Docling PDF backend (`pypdfium2` or `default`) |
+| `PDF2MD_PICTURE_DPI` | `500` | Per-figure PyMuPDF crop DPI (`150`–`600`) |
+| `PDF2MD_VLM_MAX_IMAGE_SIZE` | `2048` | Max image long-edge pixels sent to VLM |
+| `PDF2MD_VLM_EXTRACT_MAX_TOKENS` | `16384` | Default `max_tokens` for panel extraction (auto steps down on HTTP 400 cap) |
 | `HF_ENDPOINT` | - | Hugging Face mirror URL |
 
 ---
@@ -487,8 +491,8 @@ python examples/retry_failures.py --parallel 10 ~/PDFs/processed/
 - Failed panels are logged in output
 
 **Memory Issues | 内存问题**
-- Papers >20 pages: requires ~16GB RAM
-- If OOM occurs, split PDF into smaller chunks
+- Single-pass parsing uses `PyPdfiumDocumentBackend` + per-figure 500 DPI PyMuPDF cropping (~2 GB typical peak RAM)
+- If OOM still occurs on very large PDFs, split the PDF into smaller chunks or lower `PDF2MD_PICTURE_DPI`
 
 **Slow Processing | 处理缓慢**
 - Increase `PDF2MD_PARALLEL_WORKERS`

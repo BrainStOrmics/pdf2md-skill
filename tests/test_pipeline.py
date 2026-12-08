@@ -173,6 +173,70 @@ print(f"{{os.environ.get('HF_HUB_OFFLINE')}}|{{os.environ.get('TRANSFORMERS_OFFL
 
         self.assertIs(post.call_args.kwargs["json"]["enable_thinking"], False)
 
+    def test_build_docling_converter_uses_lightweight_pypdfium_options(self):
+        from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
+        from docling.datamodel.base_models import InputFormat
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PDF2MD_DOCLING_BACKEND", None)
+            converter = pipeline.build_docling_converter()
+
+        pdf_opt = converter.format_to_options[InputFormat.PDF]
+        opts = pdf_opt.pipeline_options
+        self.assertIs(opts.generate_picture_images, False)
+        self.assertIs(opts.generate_page_images, False)
+        self.assertEqual(opts.images_scale, 1.0)
+        self.assertIs(pdf_opt.backend, PyPdfiumDocumentBackend)
+
+    def test_extract_picture_images_with_fitz_crops_at_500_dpi(self):
+        import fitz
+        from PIL import Image
+
+        class _FakeBBox:
+            def __init__(self, left, top, right, bottom):
+                self.l = left
+                self.t = top
+                self.r = right
+                self.b = bottom
+
+            def to_top_left_origin(self, page_height):
+                return _FakeBBox(self.l, page_height - self.t, self.r, page_height - self.b)
+
+        class _FakeProv:
+            page_no = 1
+            bbox = _FakeBBox(72.0, 216.0, 216.0, 144.0)
+
+        class _FakePicture:
+            prov = [_FakeProv()]
+
+            def get_image(self, doc=None):
+                raise AssertionError("Docling picture.get_image should not be used when bbox is present")
+
+        class _FakeDoc:
+            pictures = [_FakePicture()]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            pdf_path = root / "sample.pdf"
+            out_dir = root / "out"
+            pdf = fitz.open()
+            page = pdf.new_page(width=400, height=400)
+            page.draw_rect(fitz.Rect(72, 184, 216, 256), color=(0, 0, 1), fill=(0.9, 0.9, 1))
+            pdf.save(str(pdf_path))
+            pdf.close()
+
+            pictures = pipeline.extract_picture_images_with_fitz(
+                pdf_path, _FakeDoc(), out_dir, dpi=500, pad_pt=0.0
+            )
+
+            self.assertEqual(len(pictures), 1)
+            img_path = out_dir / pictures[0]["path"]
+            self.assertTrue(img_path.exists())
+            with Image.open(img_path) as img:
+                # 144pt x 72pt at 500 DPI => 1000 x 500 px
+                self.assertAlmostEqual(img.width, 1000, delta=4)
+                self.assertAlmostEqual(img.height, 500, delta=4)
+
 
 if __name__ == "__main__":
     unittest.main()

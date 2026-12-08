@@ -16,7 +16,13 @@ import fitz
 from PIL import Image
 from assemble_md import assemble_and_validate
 from run_manifest import RunManifest, write_json_atomic, write_text_atomic
-from vlm_client import VLMClient, encode_image, extract_json_value
+from vlm_client import (
+    VLMClient,
+    default_extract_max_tokens,
+    default_image_max_size,
+    encode_image,
+    extract_json_value,
+)
 Image.MAX_IMAGE_PIXELS = None
 
 
@@ -139,8 +145,114 @@ def call_vlm(img_b64, prompt, model, api_base, api_key, max_tokens=300, timeout=
     return client.analyze_b64(img_b64, prompt, max_tokens=max_tokens, timeout=timeout)
 
 
-def resize_for_vlm(img_path, max_size=1024):
-    return encode_image(Path(img_path), max_size=max_size)
+def default_picture_dpi() -> int:
+    raw = os.environ.get("PDF2MD_PICTURE_DPI", "").strip()
+    if raw:
+        try:
+            return max(150, min(600, int(raw)))
+        except ValueError:
+            pass
+    return 500
+
+
+def extract_picture_images_with_fitz(
+    pdf_path: Path,
+    doc,
+    output_dir: Path,
+    *,
+    dpi: int | None = None,
+    pad_pt: float = 1.0,
+) -> list[dict]:
+    """Crop each Docling-detected picture bbox directly from PDF at high DPI via PyMuPDF.
+
+    Only the individual figure rectangle (`clip=clip`) is rasterized and freed immediately
+    after saving, keeping peak memory bounded while preserving full 500 DPI micro-text clarity.
+    """
+    effective_dpi = default_picture_dpi() if dpi is None else max(150, int(dpi))
+    images_dir = output_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    pictures: list[dict] = []
+
+    pdf_doc = fitz.open(str(pdf_path))
+    try:
+        page_count = len(pdf_doc)
+        for i, pic in enumerate(doc.pictures):
+            out_path = images_dir / f"pic_{i:03d}.png"
+            prov_list = getattr(pic, "prov", None) or []
+            if prov_list:
+                prov = prov_list[0]
+                page_idx = int(prov.page_no) - 1
+                if 0 <= page_idx < page_count:
+                    page = pdf_doc[page_idx]
+                    bbox = prov.bbox.to_top_left_origin(page_height=page.rect.height)
+                    clip = (
+                        fitz.Rect(
+                            bbox.l - pad_pt,
+                            bbox.t - pad_pt,
+                            bbox.r + pad_pt,
+                            bbox.b + pad_pt,
+                        )
+                        & page.rect
+                    )
+                    if not clip.is_empty and clip.width >= 1.0 and clip.height >= 1.0:
+                        pix = page.get_pixmap(dpi=effective_dpi, clip=clip, alpha=False)
+                        try:
+                            pix.save(str(out_path))
+                        finally:
+                            del pix
+                        pictures.append({
+                            "index": i,
+                            "path": str(out_path.relative_to(output_dir)),
+                        })
+                        continue
+            # Fallback for picture items without provenance coordinates
+            img = pic.get_image(doc=doc) if hasattr(pic, "get_image") else None
+            if img is not None:
+                img.save(str(out_path), format="PNG")
+                pictures.append({
+                    "index": i,
+                    "path": str(out_path.relative_to(output_dir)),
+                })
+    finally:
+        pdf_doc.close()
+
+    return pictures
+
+
+def build_docling_converter():
+    """Build lightweight single-pass Docling converter without keeping full-page high-DPI bitmaps."""
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import (
+        PdfPipelineOptions,
+        TableFormerMode,
+        TableStructureOptions,
+    )
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+
+    pipeline_opts = PdfPipelineOptions(
+        do_ocr=False,
+        do_table_structure=True,
+        table_structure_options=TableStructureOptions(mode=TableFormerMode.FAST),
+        generate_picture_images=False,
+        generate_page_images=False,
+        images_scale=1.0,
+    )
+    backend_pref = os.environ.get("PDF2MD_DOCLING_BACKEND", "pypdfium2").strip().lower()
+    format_kwargs = {"pipeline_options": pipeline_opts}
+    if backend_pref != "default":
+        try:
+            from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
+
+            format_kwargs["backend"] = PyPdfiumDocumentBackend
+        except ImportError:
+            pass
+    return DocumentConverter(
+        format_options={InputFormat.PDF: PdfFormatOption(**format_kwargs)}
+    )
+
+
+def resize_for_vlm(img_path, max_size=None):
+    return encode_image(Path(img_path), max_size=default_image_max_size() if max_size is None else max_size)
 
 
 def process_single_panel(client, panel_path, caption, prompt_template):
@@ -150,7 +262,12 @@ def process_single_panel(client, panel_path, caption, prompt_template):
     prompt = prompt_template.replace("{caption}", caption)
 
     try:
-        parsed = client.analyze_json_array(panel_path, prompt, max_tokens=4000, timeout=180)
+        parsed = client.analyze_json_array(
+            panel_path,
+            prompt,
+            max_tokens=default_extract_max_tokens(),
+            timeout=180,
+        )
         return name, parsed, None
     except Exception as e:
         return name, [{"fig_type": "error", "data_type": "description", "content": str(e)}], e
@@ -203,26 +320,14 @@ def main():
         print(f"  [RESUME] Reusing parsed document ({total_pages} pages)", flush=True)
     else:
         manifest.set_stage("parse", "running")
-        from docling.document_converter import DocumentConverter, PdfFormatOption
-        from docling.datamodel.base_models import InputFormat
         from docling.datamodel.document import ConversionStatus
-        from docling.datamodel.pipeline_options import PdfPipelineOptions, TableStructureOptions
-        from docling.datamodel.pipeline_options import TableFormerMode
-
-        pipeline_opts = PdfPipelineOptions(
-            do_ocr=False,
-            do_table_structure=True,
-            table_structure_options=TableStructureOptions(mode=TableFormerMode.FAST),
-            generate_picture_images=True,
-            generate_page_images=False,
-            images_scale=500/72,
-        )
 
         # Single-pass processing for accurate table extraction
-        # (Batched processing causes tables to lose headers and fragment)
-        converter = DocumentConverter(
-            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_opts)}
-        )
+        # (Batched processing causes tables to lose headers and fragment).
+        # Picture bitmaps are disabled inside Docling (images_scale=1.0) so full-page
+        # 500-DPI buffers never accumulate in RAM; PyMuPDF crops each detected figure
+        # individually at 500 DPI immediately afterward.
+        converter = build_docling_converter()
         result = converter.convert(str(pdf_path), raises_on_error=False)
         if result.status != ConversionStatus.SUCCESS:
             errors = [str(error) for error in result.errors]
@@ -243,17 +348,11 @@ def main():
         print(f"  Tables: {len(all_tables)}", flush=True)
 
         write_text_atomic(output_dir / "docling.md", md)
-        pictures = []
-        for i, pic in enumerate(doc.pictures):
-            img = pic.get_image(doc=doc)
-            if img:
-                path = output_dir / "images" / f"pic_{i:03d}.png"
-                img.save(str(path), format="PNG")
-                pictures.append({
-                    "index": i,
-                    "path": str(path.relative_to(output_dir)),
-                })
-        print(f"  Saved {len(pictures)} pictures", flush=True)
+        pictures = extract_picture_images_with_fitz(pdf_path, doc, output_dir)
+        print(
+            f"  Saved {len(pictures)} pictures at {default_picture_dpi()} DPI via PyMuPDF",
+            flush=True,
+        )
 
         bad_tables = []
         for table in all_tables:
@@ -296,7 +395,7 @@ def main():
                 response = client.analyze_image(
                     path,
                     FILTER_PROMPT,
-                    max_tokens=300,
+                    max_tokens=1024,
                     timeout=60,
                 ).strip().upper()
                 is_scientific = response == "YES" or response.startswith("YES")
@@ -452,37 +551,106 @@ def main():
         print(f"  [RESUME] Reusing {len(descriptions)} descriptions", flush=True)
     else:
         manifest.set_stage("descriptions", "running")
-        descriptions = {}
+        existing_descriptions = (
+            manifest.artifact("descriptions", {})
+            if args.resume and isinstance(manifest.artifact("descriptions", {}), dict)
+            else {}
+        )
+        descriptions = dict(existing_descriptions)
         relabel_map = {}
+        vlm_labels_by_fig = {i: {} for i in figure_panels}
 
+        desc_tasks = []
         for i, panels in figure_panels.items():
-            vlm_labels = {}
             for panel in panels:
-                label = panel["label"]
                 panel_path = output_dir / panel["path"]
-                print(f"  [pic {i+1} panel {label}] {panel_path.name}...", end=" ", flush=True)
+                if (
+                    args.resume
+                    and panel_path.name in descriptions
+                    and not str(descriptions[panel_path.name]).startswith("(failed:")
+                ):
+                    vlm_labels_by_fig[i][panel["label"]] = None
+                    continue
+                desc_tasks.append(("panel", i, panel["label"], panel_path))
+
+        for picture in pictures:
+            i = int(picture["index"])
+            if i in figure_panels and figure_panels[i]:
+                continue
+            pic_path = output_dir / picture["path"]
+            if (
+                args.resume
+                and pic_path.name in descriptions
+                and not str(descriptions[pic_path.name]).startswith("(failed:")
+            ):
+                continue
+            desc_tasks.append(("fallback", i, None, pic_path))
+
+        def _describe_item(kind, fig_idx, label, img_path):
+            if kind == "panel":
                 try:
                     resp_text = client.analyze_image(
-                        panel_path,
+                        img_path,
                         CAPTION_PROMPT,
-                        max_tokens=400,
+                        max_tokens=2048,
                         timeout=90,
                     )
-                    m_desc = re.search(r"^DESCRIPTION:\s*(.*)$", resp_text, re.MULTILINE | re.DOTALL)
+                    m_desc = re.search(
+                        r"^DESCRIPTION:\s*(.*)$", resp_text, re.MULTILINE | re.DOTALL
+                    )
                     desc_text = m_desc.group(1).strip() if m_desc else resp_text
-                    descriptions[panel_path.name] = desc_text
                     m_label = re.search(r"^LABEL:\s*(.+)$", resp_text, re.MULTILINE)
                     if m_label:
                         raw = m_label.group(1).strip().upper()
-                        vlm_labels[label] = raw if len(raw) == 1 and raw.isalpha() else None
+                        parsed_label = raw if len(raw) == 1 and raw.isalpha() else None
                     else:
-                        vlm_labels[label] = None
-                    print(f"OK ({len(desc_text)} chars)")
+                        parsed_label = None
+                    return kind, fig_idx, label, img_path.name, desc_text, parsed_label, None
                 except Exception as e:
-                    print(f"FAIL: {e}")
-                    descriptions[panel_path.name] = f"(failed: {e})"
-                    vlm_labels[label] = None
+                    return kind, fig_idx, label, img_path.name, f"(failed: {e})", None, e
+            try:
+                desc = client.analyze_image(
+                    img_path,
+                    FALLBACK_CAPTION_PROMPT,
+                    max_tokens=2048,
+                    timeout=90,
+                )
+                return kind, fig_idx, label, img_path.name, desc, None, None
+            except Exception as e:
+                return kind, fig_idx, label, img_path.name, f"(failed: {e})", None, e
 
+        def _record_description(kind, fig_idx, label, name, desc_text, parsed_label, error, done_idx):
+            descriptions[name] = desc_text
+            if kind == "panel" and label is not None:
+                vlm_labels_by_fig.setdefault(fig_idx, {})[label] = parsed_label
+            manifest.set_artifact("descriptions", descriptions, save=False)
+            manifest.set_usage("vlm", client.snapshot_usage())
+            manifest.save()
+            tag = f"pic {fig_idx + 1} panel {label}" if kind == "panel" else f"pic {fig_idx + 1} fallback"
+            if error is not None:
+                print(f"  [{done_idx}/{len(desc_tasks)}] [{tag}] {name}... FAIL: {error}", flush=True)
+            else:
+                print(f"  [{done_idx}/{len(desc_tasks)}] [{tag}] {name}... OK ({len(desc_text)} chars)", flush=True)
+
+        desc_workers = max(1, int(os.environ.get("PDF2MD_PARALLEL_WORKERS", "10")))
+        if len(desc_tasks) > 1 and desc_workers > 1:
+            print(
+                f"  Describing {len(desc_tasks)} image(s) in parallel (max {desc_workers} workers)...",
+                flush=True,
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=desc_workers) as executor:
+                futures = [
+                    executor.submit(_describe_item, kind, fig_idx, label, img_path)
+                    for kind, fig_idx, label, img_path in desc_tasks
+                ]
+                for done_idx, future in enumerate(concurrent.futures.as_completed(futures), 1):
+                    _record_description(*future.result(), done_idx)
+        else:
+            for done_idx, (kind, fig_idx, label, img_path) in enumerate(desc_tasks, 1):
+                _record_description(*_describe_item(kind, fig_idx, label, img_path), done_idx)
+
+        for i, panels in figure_panels.items():
+            vlm_labels = vlm_labels_by_fig.get(i, {})
             positional_labels = {panel["label"] for panel in panels}
             used = set()
             for panel in panels:
@@ -495,25 +663,6 @@ def main():
                     used.add(label)
             for lbl, actual in relabel_map.get(i, {}).items():
                 print(f"    relabel {lbl}->{actual}", flush=True)
-
-        for picture in pictures:
-            i = int(picture["index"])
-            if i in figure_panels and figure_panels[i]:
-                continue
-            pic_path = output_dir / picture["path"]
-            print(f"  [pic {i+1} fallback] {pic_path.name}...", end=" ", flush=True)
-            try:
-                desc = client.analyze_image(
-                    pic_path,
-                    FALLBACK_CAPTION_PROMPT,
-                    max_tokens=300,
-                    timeout=90,
-                )
-                descriptions[pic_path.name] = desc
-                print(f"OK ({len(desc)} chars)")
-            except Exception as e:
-                print(f"FAIL: {e}")
-                descriptions[pic_path.name] = f"(failed: {e})"
 
         manifest.set_artifact("descriptions", descriptions, save=False)
         manifest.set_artifact("relabel_map", relabel_map, save=False)
@@ -551,7 +700,7 @@ def main():
                         table_md = client.analyze_b64(
                             img_b64,
                             TABLE_PROMPT,
-                            max_tokens=8000,
+                            max_tokens=default_extract_max_tokens(),
                             timeout=180,
                         )
                         extracted_tables[table_ref] = table_md

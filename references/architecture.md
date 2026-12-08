@@ -46,7 +46,8 @@ This keeps titles, authors, abstracts, middle text, and references continuous ev
 
 - OpenAI-compatible request payload construction
 - Optional `enable_thinking`
-- String/list/dict response normalization
+- Default image long-edge limit `2048px` (`PDF2MD_VLM_MAX_IMAGE_SIZE`) and default extraction budget `16384` tokens (`PDF2MD_VLM_EXTRACT_MAX_TOKENS`) with automatic HTTP 400 `max_tokens` step-down (`16384 -> 8192 -> 4096`)
+- String/list/dict response normalization and `finish_reason=length` truncation diagnostics
 - Retry with exponential backoff for 429, 5xx, timeouts, empty responses, and malformed JSON
 - JSON extraction and required panel fields
 - Token usage accounting
@@ -72,7 +73,8 @@ The API may return content as a string, list, or dictionary. `VLMClient.normaliz
 
 ## Memory Management
 
-- **Single-pass (default)**: Process entire PDF at once. Requires ~16GB RAM for typical papers (10-20 pages).
+- **Single-pass lightweight parse (default)**: Docling runs with `PyPdfiumDocumentBackend` (`PDF2MD_DOCLING_BACKEND`, default `pypdfium2`), `generate_picture_images=False`, `generate_page_images=False`, and `images_scale=1.0` so full-page high-DPI bitmaps are never retained in memory.
+- **Per-figure 500 DPI crop**: `extract_picture_images_with_fitz()` rasterizes only each detected figure bounding box (`clip=clip`) via PyMuPDF at `500` DPI (`PDF2MD_PICTURE_DPI`) and releases each pixmap immediately, keeping typical peak RAM around ~2 GB while preserving dense micro-text clarity.
 - **If OOM occurs**: Stop the run, use a machine with more memory, or split the input PDF before rerunning. This fallback is manual.
 - Don't hold all docling results in memory simultaneously if processing multiple PDFs.
 

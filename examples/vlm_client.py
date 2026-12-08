@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -56,11 +57,32 @@ def extract_json_value(text: str) -> Any:
     return candidates[-1]
 
 
-def encode_image(path: Path, max_size: int = 1024) -> str:
+def default_image_max_size() -> int:
+    raw = os.environ.get("PDF2MD_VLM_MAX_IMAGE_SIZE", "").strip()
+    if raw:
+        try:
+            return max(256, int(raw))
+        except ValueError:
+            pass
+    return 2048
+
+
+def default_extract_max_tokens() -> int:
+    raw = os.environ.get("PDF2MD_VLM_EXTRACT_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            return max(1024, int(raw))
+        except ValueError:
+            pass
+    return 16384
+
+
+def encode_image(path: Path, max_size: int | None = None) -> str:
+    limit = default_image_max_size() if max_size is None else max(256, int(max_size))
     image = Image.open(path)
     width, height = image.size
-    if max(width, height) > max_size:
-        ratio = max_size / max(width, height)
+    if max(width, height) > limit:
+        ratio = limit / max(width, height)
         image = image.resize((int(width * ratio), int(height * ratio)), Image.LANCZOS)
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
@@ -118,22 +140,33 @@ class VLMClient:
         return payload
 
     def _request_once(self, img_b64: str, prompt: str, max_tokens: int, timeout: int) -> str:
-        response = self.session.post(
-            f"{self.api_base}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            json=self._payload(img_b64, prompt, max_tokens),
-            timeout=timeout,
-        )
-        status = int(getattr(response, "status_code", 200))
-        if status == 429 or status >= 500:
-            raise _RetryableVLMError(f"VLM API returned HTTP {status}")
-        if status >= 400:
-            raise VLMError(f"VLM API returned HTTP {status}: {response.text[:500]}")
+        effective_max_tokens = int(max_tokens)
+        response = None
+        while True:
+            response = self.session.post(
+                f"{self.api_base}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=self._payload(img_b64, prompt, effective_max_tokens),
+                timeout=timeout,
+            )
+            status = int(getattr(response, "status_code", 200))
+            if status == 429 or status >= 500:
+                raise _RetryableVLMError(f"VLM API returned HTTP {status}")
+            if status == 400 and effective_max_tokens > 4096:
+                body_lower = str(getattr(response, "text", "") or "").lower()
+                if "max_tokens" in body_lower or "max_completion_tokens" in body_lower:
+                    effective_max_tokens = 8192 if effective_max_tokens > 8192 else 4096
+                    continue
+            if status >= 400:
+                raise VLMError(f"VLM API returned HTTP {status}: {response.text[:500]}")
+            break
         data = response.json()
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        message = choice["message"]
+        finish_reason = choice.get("finish_reason")
         content = normalize_content(message.get("content", "")).strip()
         usage = data.get("usage") or {}
         with self._usage_lock:
@@ -141,6 +174,10 @@ class VLMClient:
             for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 self.usage[key] += int(usage.get(key, 0) or 0)
         if not content:
+            if finish_reason == "length":
+                raise _RetryableVLMError(
+                    f"VLM returned empty content (finish_reason=length at max_tokens={effective_max_tokens})"
+                )
             raise _RetryableVLMError("VLM returned empty content")
         return content
 
@@ -167,11 +204,12 @@ class VLMClient:
         path: Path,
         prompt: str,
         *,
-        max_tokens: int = 300,
+        max_tokens: int = 2048,
         timeout: int = 90,
+        max_size: int | None = None,
     ) -> str:
         return self.analyze_b64(
-            encode_image(Path(path)),
+            encode_image(Path(path), max_size=max_size),
             prompt,
             max_tokens=max_tokens,
             timeout=timeout,
@@ -182,13 +220,15 @@ class VLMClient:
         path: Path,
         prompt: str,
         *,
-        max_tokens: int = 4000,
+        max_tokens: int | None = None,
         timeout: int = 180,
+        max_size: int | None = None,
     ) -> list[dict[str, Any]]:
-        img_b64 = encode_image(Path(path))
+        effective_max_tokens = default_extract_max_tokens() if max_tokens is None else max_tokens
+        img_b64 = encode_image(Path(path), max_size=max_size)
 
         def operation() -> list[dict[str, Any]]:
-            text = self._request_once(img_b64, prompt, max_tokens, timeout)
+            text = self._request_once(img_b64, prompt, effective_max_tokens, timeout)
             value = extract_json_value(text)
             if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
                 raise ValueError("Expected a JSON array of objects")

@@ -1,9 +1,13 @@
+import base64
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -15,7 +19,7 @@ sys.path.insert(0, str(EXAMPLES))
 from assemble_md import assemble_and_validate
 import retry_failures
 from run_manifest import RunManifest
-from vlm_client import VLMClient
+from vlm_client import VLMClient, VLMError, encode_image
 
 
 class _FakeResponse:
@@ -133,6 +137,78 @@ class VLMClientTests(unittest.TestCase):
 
         self.assertEqual(result[0]["fig_type"], "plot")
         self.assertIs(session.calls[-1][1]["json"]["enable_thinking"], False)
+
+    def test_default_image_max_size_2048_and_max_tokens_stepdown(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            medium_path = Path(temp_dir) / "medium.png"
+            large_path = Path(temp_dir) / "large.png"
+            Image.new("RGB", (1600, 800), "white").save(medium_path)
+            Image.new("RGB", (3000, 1500), "white").save(large_path)
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("PDF2MD_VLM_MAX_IMAGE_SIZE", None)
+                os.environ.pop("PDF2MD_VLM_EXTRACT_MAX_TOKENS", None)
+                medium_img = Image.open(io.BytesIO(base64.b64decode(encode_image(medium_path))))
+                large_img = Image.open(io.BytesIO(base64.b64decode(encode_image(large_path))))
+                self.assertEqual(medium_img.size, (1600, 800))
+                self.assertEqual(large_img.size, (2048, 1024))
+
+                session = _FakeSession(
+                    [
+                        _FakeResponse(400, {"error": {"message": "max_tokens must be <= 4096"}}),
+                        _FakeResponse(400, {"error": {"message": "max_tokens must be <= 4096"}}),
+                        _FakeResponse(
+                            200,
+                            {
+                                "choices": [
+                                    {
+                                        "message": {
+                                            "content": '[{"fig_type":"plot","data_type":"none","content":""}]'
+                                        }
+                                    }
+                                ]
+                            },
+                        ),
+                    ]
+                )
+                client = VLMClient(
+                    model="test",
+                    api_base="https://example.test/v1",
+                    api_key="key",
+                    session=session,
+                    sleep=lambda _: None,
+                )
+                result = client.analyze_json_array(medium_path, "prompt")
+
+            self.assertEqual(result[0]["fig_type"], "plot")
+            self.assertEqual(
+                [call[1]["json"]["max_tokens"] for call in session.calls],
+                [16384, 8192, 4096],
+            )
+
+    def test_empty_content_with_finish_reason_length_surfaces_diagnostic(self):
+        session = _FakeSession(
+            [
+                _FakeResponse(
+                    200,
+                    {"choices": [{"finish_reason": "length", "message": {"content": ""}}]},
+                )
+            ]
+        )
+        client = VLMClient(
+            model="test",
+            api_base="https://example.test/v1",
+            api_key="key",
+            max_attempts=1,
+            session=session,
+            sleep=lambda _: None,
+        )
+
+        with self.assertRaises(VLMError) as ctx:
+            client.analyze_b64("image", "prompt", max_tokens=512)
+
+        self.assertIn("finish_reason=length", str(ctx.exception))
+        self.assertIn("max_tokens=512", str(ctx.exception))
 
 
 class AssemblerTests(unittest.TestCase):

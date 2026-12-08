@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from assemble_md import assemble_and_validate
 from pipeline import configure_runtime, load_config, load_panel_prompt
 from run_manifest import RunManifest, write_json_atomic
-from vlm_client import VLMClient
+from vlm_client import VLMClient, default_extract_max_tokens
 
 
 def retry_single_panel(panel_path, caption, panel_prompt, client):
@@ -43,7 +43,12 @@ def retry_single_panel(panel_path, caption, panel_prompt, client):
     """
     try:
         prompt = panel_prompt.replace('{caption}', caption)
-        result = client.analyze_json_array(panel_path, prompt, max_tokens=4000, timeout=180)
+        result = client.analyze_json_array(
+            panel_path,
+            prompt,
+            max_tokens=default_extract_max_tokens(),
+            timeout=180,
+        )
         return True, result, None
     except Exception as e:
         return False, None, str(e)
