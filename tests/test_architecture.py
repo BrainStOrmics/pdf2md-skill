@@ -18,7 +18,7 @@ sys.path.insert(0, str(EXAMPLES))
 
 from assemble_md import assemble_and_validate
 import retry_failures
-from run_manifest import RunManifest
+from run_manifest import RunManifest, write_json_atomic, write_text_atomic
 from vlm_client import VLMClient, VLMError, encode_image
 
 
@@ -57,9 +57,33 @@ class ManifestTests(unittest.TestCase):
             self.assertTrue(loaded.stage_completed("parse"))
             self.assertEqual(loaded.artifact("source_markdown"), "docling.md")
             self.assertEqual(
-                list(output_dir.glob(".run_manifest.json.*.tmp")),
+                list(output_dir.glob(".*.tmp")),
                 [],
             )
+
+    def test_atomic_write_uses_short_temp_prefix_for_long_filename(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            long_md = output_dir / ("A" * 140 + "_complete.md")
+            long_json = output_dir / ("B" * 140 + ".json")
+
+            seen_prefixes = []
+            import run_manifest as rm_mod
+
+            orig_mkstemp = rm_mod.tempfile.mkstemp
+
+            def spy_mkstemp(*args, **kwargs):
+                seen_prefixes.append(kwargs.get("prefix", ""))
+                return orig_mkstemp(*args, **kwargs)
+
+            with patch.object(rm_mod.tempfile, "mkstemp", side_effect=spy_mkstemp):
+                write_text_atomic(long_md, "hello")
+                write_json_atomic(long_json, {"ok": True})
+
+            self.assertEqual(long_md.read_text(encoding="utf-8"), "hello")
+            self.assertEqual(json.loads(long_json.read_text(encoding="utf-8")), {"ok": True})
+            self.assertEqual(seen_prefixes, [".tmp.", ".tmp."])
+            self.assertEqual(list(output_dir.glob(".*.tmp")), [])
 
 
 class VLMClientTests(unittest.TestCase):
