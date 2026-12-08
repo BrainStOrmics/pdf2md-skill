@@ -10,7 +10,7 @@
 ### For Claude Code | Claude Code 用户
 
 ```bash
-git clone https://github.com/your-repo/pdf2md-skill.git
+git clone https://github.com/BrainStOrmics/pdf2md-skill.git
 cd pdf2md-skill
 bash install.sh claude
 ```
@@ -18,7 +18,7 @@ bash install.sh claude
 ### For Codex | Codex 用户
 
 ```bash
-git clone https://github.com/your-repo/pdf2md-skill.git
+git clone https://github.com/BrainStOrmics/pdf2md-skill.git
 cd pdf2md-skill
 bash install.sh codex
 ```
@@ -26,7 +26,7 @@ bash install.sh codex
 ### Auto-Detect | 自动检测
 
 ```bash
-git clone https://github.com/your-repo/pdf2md-skill.git
+git clone https://github.com/BrainStOrmics/pdf2md-skill.git
 cd pdf2md-skill
 bash install.sh  # Automatically detects your agent
 ```

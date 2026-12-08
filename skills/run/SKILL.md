@@ -35,11 +35,11 @@ The reference implementation is `examples/pipeline.py`. For CLI options, see the
 
 ## 7-Step Pipeline
 
-### Step 1: PDF Parsing (docling, single-pass)
+### Step 1: PDF Parsing (docling + PyMuPDF, single-pass)
 
 Process entire PDF in one pass. Single-pass preserves table structure context.
-- Requires ~16GB RAM for papers up to 20 pages
-- This implementation has no automatic low-memory fallback. If OOM occurs, stop and split the input PDF before rerunning.
+- Uses lightweight `PyPdfiumDocumentBackend` (`PDF2MD_DOCLING_BACKEND`, default `pypdfium2`) with `generate_picture_images=False`, `generate_page_images=False`, and `images_scale=1.0`, then crops each detected figure bbox at 500 DPI (`PDF2MD_PICTURE_DPI`) via PyMuPDF (~2 GB typical peak RAM).
+- This implementation has no automatic chunking fallback. If OOM still occurs on very large PDFs, stop and split the input PDF before rerunning.
 - Docling `partial_success`, `failure`, or `skipped` statuses mark the `parse` Stage as failed; do not continue with an incomplete document.
 
 ### Step 2: Image Filtering

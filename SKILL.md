@@ -48,7 +48,7 @@ pdf2md-skill/
 │   ├── figure_rules.md       # 9-rule VLM classification prompt
 │   └── troubleshooting.md    # Problem-solution lookup
 └── examples/
-    ├── pipeline.py           # Reference implementation (~620 lines)
+    ├── pipeline.py           # Reference implementation (single-pass, resumable)
     ├── check_failures.py     # Check for failed panel extractions
     ├── retry_failures.py     # Retry failed panels with VLM API
     ├── assemble_md.py        # Reassemble Markdown and run quality checks

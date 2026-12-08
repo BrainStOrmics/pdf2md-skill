@@ -31,9 +31,9 @@
   Automatically detect and retry failed panels due to network errors (up to 3 times)  
   自动检测并重试因网络错误失败的面板（最多 3 次）
 
-- 🛠️ **Modular Pipeline** | 模块化流程  
-  7-step pipeline with checkpoint support for resuming interrupted runs  
-  7 步流程，支持断点续传
+- 🛠️ **Modular & Resumable Pipeline** | 模块化可续传流程  
+  Restartable stages with `run_manifest.json` checkpoints (`--resume`), automated `quality_report.json` gate, and lightweight `PyPdfium` + PyMuPDF 500-DPI per-figure cropping (~2 GB typical peak RAM)  
+  基于 `run_manifest.json` 的阶段与面板级断点续传（`--resume`）、`quality_report.json` 自动质量门禁，以及低内存 `PyPdfium` + PyMuPDF 500 DPI 单图裁切（常规峰值约 2 GB 内存）
 
 - 🤖 **Agent-Ready** | 智能体就绪  
   Fully automatic workflow: pipeline → check → retry → report, no manual intervention needed  
@@ -111,7 +111,7 @@
 
 ```bash
 # Clone and install | 克隆并安装
-git clone https://github.com/your-repo/pdf2md-skill.git
+git clone https://github.com/BrainStOrmics/pdf2md-skill.git
 cd pdf2md-skill
 ./install.sh  # Auto-detects your agent
 ```
@@ -287,9 +287,9 @@ python examples/retry_failures.py --dry-run ~/PDFs/processed/
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Step 1: PDF Parsing (docling)                              │
-│  ├─ Single-pass document conversion                         │
-│  └─ Extract images, tables, text                            │
+│  Step 1: PDF Parsing (docling + PyMuPDF)                    │
+│  ├─ Lightweight single-pass parse (PyPdfium, images_scale=1)│
+│  └─ Per-figure 500 DPI crop via PyMuPDF (~2 GB typical RAM) │
 ├─────────────────────────────────────────────────────────────┤
 │  Step 2: Image Filtering                                    │
 │  ├─ Size filter (>30KB)                                     │
@@ -310,8 +310,9 @@ python examples/retry_failures.py --dry-run ~/PDFs/processed/
 │  ├─ Extract numerical data as CSV                           │
 │  └─ Process all panels in parallel (10x faster!)            │
 ├─────────────────────────────────────────────────────────────┤
-│  Step 7: Markdown Assembly                                  │
-│  └─ Combine text, figures, and data into final MD           │
+│  Step 7: Markdown Assembly & Quality Gate                   │
+│  ├─ Combine text, figures, and data via assemble_md.py      │
+│  └─ Validate links, placeholders & panels (quality_report)  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -321,11 +322,16 @@ python examples/retry_failures.py --dry-run ~/PDFs/processed/
 
 ```
 pdf2md-skill/
+├── SKILL.md                  # Agent skill index | 智能体技能入口
+├── install.sh                # Installer for Claude Code / Codex | 一键安装脚本
 ├── examples/
-│   ├── pipeline.py           # Main pipeline script | 主流程脚本
+│   ├── pipeline.py           # Main resumable pipeline | 主流程脚本
+│   ├── vlm_client.py         # Unified VLM client & retries | 统一 VLM 客户端与重试
+│   ├── run_manifest.py       # Durable stage/panel checkpoints | 阶段与面板状态持久化
+│   ├── assemble_md.py        # Unified MD assembly & quality gate | 组装与质量门禁
 │   ├── check_failures.py     # Check failed panels | 检查失败面板
-│   ├── retry_failures.py     # Retry failed panels | 重试失败面板
-│   └── resume_step6.py       # Resume interrupted runs | 断点续传脚本
+│   ├── retry_failures.py     # Retry failed panels & reassemble | 重试失败面板并重组装
+│   └── resume_step6.py       # Wrapper for pipeline --resume | 断点续传快捷脚本
 ├── skills/
 │   ├── setup/SKILL.md        # Environment setup | 环境设置
 │   ├── config/SKILL.md       # Configuration guide | 配置指南
@@ -335,7 +341,8 @@ pdf2md-skill/
 │   ├── figure_rules.md       # 9-rule classification prompt | 9规则分类提示
 │   ├── architecture.md       # Implementation details | 实现细节
 │   └── troubleshooting.md    # Common issues & solutions | 常见问题与解决方案
-├── config.yaml               # VLM API configuration | VLM API 配置
+├── tests/                    # Unit tests | 单元测试
+├── config.yaml               # VLM API configuration (gitignored) | VLM API 配置
 ├── config.example.yaml       # Configuration template | 配置模板
 └── README.md                 # This file | 本文件
 ```
@@ -371,7 +378,8 @@ vlm:
 | `pdf` | (required) | Path to input PDF |
 | `--output` / `-o` | `<pdf>-with-csv` | Output directory |
 | `--config` | `config.yaml` | VLM config file path |
-| `--overwrite` | `false` | Replace existing output |
+| `--overwrite` | `false` | Replace existing pipeline-managed outputs |
+| `--resume` | `false` | Resume completed stages and panel checkpoints from `run_manifest.json` |
 | `--filter-size` | `30` | Min image size (KB) |
 | `--keep-original-images` | `false` | Keep `pic_*.png` files |
 
@@ -393,6 +401,9 @@ vlm:
 ```
 output/
 ├── paper_complete.md          # Final Markdown | 最终 Markdown
+├── run_manifest.json          # Durable stage & panel checkpoints | 阶段与面板状态
+├── quality_report.json        # Automated quality gate report | 自动质量门禁报告
+├── docling.md                 # Parsed source Markdown | Docling 原始解析文本
 ├── panels_data.json           # Raw CSV data | 原始 CSV 数据
 ├── descriptions.json          # Panel captions | 面板描述
 ├── panels/                    # Individual panels | 独立面板
@@ -424,10 +435,13 @@ python examples/pipeline.py paper.pdf -o output/
 
 ### Resume Interrupted Runs | 恢复中断的运行
 
-If the pipeline is interrupted at Step 6:
+If the pipeline is interrupted at any stage, resume from `run_manifest.json` (completed stages and valid panels are skipped automatically):
 
 ```bash
-# Resume from checkpoint | 从断点恢复
+# Resume directly with pipeline.py | 原生断点续传
+python examples/pipeline.py paper.pdf -o output/ --resume
+
+# Or via the convenience wrapper | 或使用快捷入口
 python examples/resume_step6.py output/
 ```
 
@@ -534,7 +548,7 @@ MIT License - see LICENSE file for details
 ## 🙏 Acknowledgments | 致谢
 
 - [docling](https://github.com/DS4SD/docling) - PDF parsing
-- [figpanel](https://github.com/your-repo/figpanel) - Panel detection
+- `figpanel` - YOLOv12-based scientific panel detection
 - [Hugging Face](https://huggingface.co/) - Model hosting
 
 ---

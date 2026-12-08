@@ -109,6 +109,16 @@ python examples/pipeline.py paper.pdf --filter-size 10
 python examples/pipeline.py paper.pdf --keep-original-images
 ```
 
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PDF2MD_PARALLEL_WORKERS` | `10` | Max concurrent VLM API calls |
+| `PDF2MD_DOCLING_BACKEND` | `pypdfium2` | Docling PDF backend (`pypdfium2` or `default`) |
+| `PDF2MD_PICTURE_DPI` | `500` | Per-figure PyMuPDF crop DPI (`150`–`600`) |
+| `PDF2MD_VLM_MAX_IMAGE_SIZE` | `2048` | Max image long-edge pixels sent to VLM |
+| `PDF2MD_VLM_EXTRACT_MAX_TOKENS` | `16384` | Default `max_tokens` for panel extraction (auto steps down on HTTP 400 cap) |
+
 ## Input/Output Contract
 
 ### Input
